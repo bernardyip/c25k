@@ -50,9 +50,10 @@
 </head>
 <body class="min-h-screen bg-black text-neutral-100 antialiased selection:bg-orange-500/30">
 
-  <!-- Hidden audio elements for Android screen-off Media Session & WAV cue playback -->
-  <audio id="keepAliveAudio" loop playsinline preload="auto"></audio>
-  <audio id="cueAudio" playsinline preload="auto"></audio>
+  <!-- Single continuous workout audio track (keeps playing natively when Android screen is off) -->
+  <audio id="workoutAudio" playsinline preload="auto"></audio>
+  <!-- Separate short cue player for Test Run / Test Walk buttons -->
+  <audio id="previewAudio" playsinline preload="auto"></audio>
 
   <!-- Toast Container -->
   <div id="toastContainer" class="fixed top-4 right-4 z-50 flex flex-col gap-2 pointer-events-none max-w-xs w-full px-2 sm:px-0"></div>
@@ -244,7 +245,7 @@
               <svg class="w-4 h-4 text-orange-400" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2.2">
                 <path stroke-linecap="round" stroke-linejoin="round" d="M15.536 8.464a5 5 0 010 7.072m2.828-9.9a9 9 0 010 12.728M5.586 15H4a1 1 0 01-1-1v-4a1 1 0 011-1h1.586l4.707-4.707C10.923 3.663 12 4.109 12 5v14c0 .891-1.077 1.337-1.707.707L5.586 15z" />
               </svg>
-              2-Cue Audio &amp; Screen-Off Controls
+              2-Cue Audio &amp; Settings
             </h2>
             <span id="volumeLabel" class="text-xs font-mono font-semibold text-neutral-400 tabular-nums">90%</span>
           </div>
@@ -277,15 +278,7 @@
           </div>
 
           <!-- Toggles Grid -->
-          <div class="grid grid-cols-1 sm:grid-cols-3 lg:grid-cols-1 gap-2.5">
-            <label class="flex items-center justify-between gap-2 p-3 rounded-2xl bg-neutral-950 border border-neutral-800 cursor-pointer select-none">
-              <div class="min-w-0">
-                <div class="text-xs font-semibold text-neutral-100">Screen-Off Audio</div>
-                <div class="text-[10px] text-neutral-400 leading-tight mt-0.5">Silent keep-alive session</div>
-              </div>
-              <input id="keepAliveToggle" type="checkbox" checked class="w-4 h-4 rounded accent-orange-500 shrink-0 cursor-pointer">
-            </label>
-
+          <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-1 gap-2.5">
             <label class="flex items-center justify-between gap-2 p-3 rounded-2xl bg-neutral-950 border border-neutral-800 cursor-pointer select-none">
               <div class="min-w-0">
                 <div class="text-xs font-semibold text-neutral-100">Vibrate</div>
@@ -302,7 +295,6 @@
               <input id="wakeLockToggle" type="checkbox" class="w-4 h-4 rounded accent-orange-500 shrink-0 cursor-pointer">
             </label>
           </div>
-
         </section>
 
       </div>
@@ -530,14 +522,67 @@
     ];
 
     // =========================================================================
-    // 2. IN-MEMORY WAV AUDIO SYNTHESIZER (44.1 kHz, offline & screen-off ready)
+    // 2. SINGLE-TRACK PRE-BAKED WORKOUT AUDIO ENGINE (Screen-Off Proof on Android)
+    //    Bakes the entire workout into one native 16-bit PCM WAV file so Android's
+    //    OS media decoder plays every Run/Walk cue even when JS timers are frozen
+    //    with the screen locked.
     // =========================================================================
-    const SAMPLE_RATE = 44100;
+    const TRACK_SAMPLE_RATE = 11025; // Crisp up to 5.5 kHz, compact in mobile RAM
 
-    function encodeWavBlobUrl(floatSamples) {
-      const numSamples = floatSamples.length;
-      const buffer = new ArrayBuffer(44 + numSamples * 2);
-      const view = new DataView(buffer);
+    const CUE_PATTERNS = {
+      // RUN: bright ascending 3-note bell chime (F5 -> A5 -> C6)
+      run: [
+        { freq: 698.46, dur: 0.15, gap: 0.045 },
+        { freq: 880.00, dur: 0.15, gap: 0.045 },
+        { freq: 1046.50, dur: 0.34, gap: 0.02 }
+      ],
+      // WALK: exact descending mirror of Run (C6 -> A5 -> F5)
+      walk: [
+        { freq: 1046.50, dur: 0.15, gap: 0.045 },
+        { freq: 880.00, dur: 0.15, gap: 0.045 },
+        { freq: 698.46, dur: 0.34, gap: 0.02 }
+      ],
+      // FINISH: celebratory 4-note chord arpeggio (F5 -> A5 -> C6 -> F6)
+      finish: [
+        { freq: 698.46, dur: 0.13, gap: 0.035 },
+        { freq: 880.00, dur: 0.13, gap: 0.035 },
+        { freq: 1046.50, dur: 0.13, gap: 0.035 },
+        { freq: 1396.91, dur: 0.48, gap: 0.02 }
+      ]
+    };
+
+    function synthCueInt16(notes, sampleRate) {
+      const totalSec = notes.reduce((sum, n) => sum + n.dur + (n.gap || 0), 0);
+      const out = new Int16Array(Math.ceil(totalSec * sampleRate));
+      let cursor = 0;
+
+      for (const note of notes) {
+        const len = Math.floor(note.dur * sampleRate);
+        const attack = Math.min(len * 0.12, 0.015 * sampleRate);
+        const release = Math.min(len * 0.35, 0.06 * sampleRate);
+
+        for (let i = 0; i < len; i++) {
+          const t = i / sampleRate;
+          let env = 1;
+          if (i < attack) env = i / attack;
+          else if (i > len - release) env = (len - i) / release;
+
+          const base = Math.sin(2 * Math.PI * note.freq * t);
+          const harmonic2 = Math.sin(2 * Math.PI * note.freq * 2 * t) * 0.42;
+          const harmonic3 = Math.sin(2 * Math.PI * note.freq * 3 * t) * 0.18;
+          const mixed = ((base + harmonic2 + harmonic3) / 1.60) * 0.96 * env;
+          const clamped = Math.max(-1, Math.min(1, mixed));
+          out[cursor + i] = Math.round(clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff);
+        }
+        cursor += len + Math.floor((note.gap || 0) * sampleRate);
+      }
+      return out;
+    }
+
+    function buildWavBlobFromInt16(pcmInt16, sampleRate) {
+      const byteLength = pcmInt16.byteLength;
+      const header = new ArrayBuffer(44);
+      const view = new DataView(header);
 
       function writeStr(offset, str) {
         for (let i = 0; i < str.length; i++) {
@@ -546,118 +591,81 @@
       }
 
       writeStr(0, 'RIFF');
-      view.setUint32(4, 36 + numSamples * 2, true);
+      view.setUint32(4, 36 + byteLength, true);
       writeStr(8, 'WAVE');
       writeStr(12, 'fmt ');
       view.setUint32(16, 16, true);
-      view.setUint16(20, 1, true);
-      view.setUint16(22, 1, true);
-      view.setUint32(24, SAMPLE_RATE, true);
-      view.setUint32(28, SAMPLE_RATE * 2, true);
+      view.setUint16(20, 1, true); // PCM
+      view.setUint16(22, 1, true); // Mono
+      view.setUint32(24, sampleRate, true);
+      view.setUint32(28, sampleRate * 2, true);
       view.setUint16(32, 2, true);
       view.setUint16(34, 16, true);
       writeStr(36, 'data');
-      view.setUint32(40, numSamples * 2, true);
+      view.setUint32(40, byteLength, true);
 
-      let offset = 44;
-      for (let i = 0; i < numSamples; i++) {
-        const clamped = Math.max(-1, Math.min(1, floatSamples[i]));
-        view.setInt16(offset, clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff, true);
-        offset += 2;
-      }
-
-      const blob = new Blob([buffer], { type: 'audio/wav' });
+      const blob = new Blob([header, pcmInt16.buffer], { type: 'audio/wav' });
       return URL.createObjectURL(blob);
     }
 
-    function synthToneSequence(notes) {
-      const totalSec = notes.reduce((sum, n) => sum + n.dur + (n.gap || 0), 0);
-      const samples = new Float32Array(Math.ceil(totalSec * SAMPLE_RATE));
-      let cursor = 0;
-
-      for (const note of notes) {
-        const len = Math.floor(note.dur * SAMPLE_RATE);
-        const attack = Math.min(len * 0.12, 0.015 * SAMPLE_RATE);
-        const release = Math.min(len * 0.35, 0.06 * SAMPLE_RATE);
-
-        for (let i = 0; i < len; i++) {
-          const t = i / SAMPLE_RATE;
-          let env = 1;
-          if (i < attack) env = i / attack;
-          else if (i > len - release) env = (len - i) / release;
-
-          const base = Math.sin(2 * Math.PI * note.freq * t);
-          const harmonic2 = Math.sin(2 * Math.PI * note.freq * 2 * t) * 0.42;
-          const harmonic3 = Math.sin(2 * Math.PI * note.freq * 3 * t) * 0.18;
-          const mixed = (base + harmonic2 + harmonic3) / 1.60;
-          samples[cursor + i] = mixed * 0.96 * env;
-        }
-        cursor += len + Math.floor((note.gap || 0) * SAMPLE_RATE);
-      }
-      return encodeWavBlobUrl(samples);
-    }
-
-    function synthSilentKeepAlive() {
-      const samples = new Float32Array(SAMPLE_RATE);
-      for (let i = 0; i < samples.length; i++) {
-        samples[i] = (i % 2 === 0 ? 1 : -1) * 0.00004;
-      }
-      return encodeWavBlobUrl(samples);
-    }
-
-    const AUDIO_URLS = {
-      keepAlive: synthSilentKeepAlive(),
-      // RUN: clear, bright ascending 3-note chime (F5 -> A5 -> C6)
-      run: synthToneSequence([
-        { freq: 698.46, dur: 0.15, gap: 0.045, bright: true },
-        { freq: 880.00, dur: 0.15, gap: 0.045, bright: true },
-        { freq: 1046.50, dur: 0.34, gap: 0.02, bright: true }
-      ]),
-      // WALK: exact descending mirror of the run sound (C6 -> A5 -> F5)
-      walk: synthToneSequence([
-        { freq: 1046.50, dur: 0.15, gap: 0.045, bright: true },
-        { freq: 880.00, dur: 0.15, gap: 0.045, bright: true },
-        { freq: 698.46, dur: 0.34, gap: 0.02, bright: true }
-      ]),
-      // FINISH: celebratory 4-note chord arpeggio (F5 -> A5 -> C6 -> F6)
-      finish: synthToneSequence([
-        { freq: 698.46, dur: 0.13, gap: 0.035, bright: true },
-        { freq: 880.00, dur: 0.13, gap: 0.035, bright: true },
-        { freq: 1046.50, dur: 0.13, gap: 0.035, bright: true },
-        { freq: 1396.91, dur: 0.48, gap: 0.02, bright: true }
-      ])
+    // Pre-synthesize the 3 cue PCM buffers once
+    const CUE_PCM = {
+      run: synthCueInt16(CUE_PATTERNS.run, TRACK_SAMPLE_RATE),
+      walk: synthCueInt16(CUE_PATTERNS.walk, TRACK_SAMPLE_RATE),
+      finish: synthCueInt16(CUE_PATTERNS.finish, TRACK_SAMPLE_RATE)
     };
 
-    let audioCtx = null;
-    function fallbackBeep(kind) {
-      try {
-        const AudioCtx = window.AudioContext || window.webkitAudioContext;
-        if (!AudioCtx) return;
-        if (!audioCtx) audioCtx = new AudioCtx();
-        if (audioCtx.state === 'suspended') audioCtx.resume();
-        const now = audioCtx.currentTime;
-        const seq = kind === 'run'
-          ? [[698.46, 0, 0.15], [880.0, 0.195, 0.15], [1046.5, 0.39, 0.34]]
-          : kind === 'finish'
-            ? [[698.46, 0, 0.13], [880.0, 0.165, 0.13], [1046.5, 0.33, 0.13], [1396.91, 0.495, 0.48]]
-            : [[1046.5, 0, 0.15], [880.0, 0.195, 0.15], [698.46, 0.39, 0.34]];
+    const PREVIEW_URLS = {
+      run: buildWavBlobFromInt16(CUE_PCM.run, TRACK_SAMPLE_RATE),
+      walk: buildWavBlobFromInt16(CUE_PCM.walk, TRACK_SAMPLE_RATE)
+    };
 
-        seq.forEach(([freq, offset, dur]) => {
-          const osc = audioCtx.createOscillator();
-          const gain = audioCtx.createGain();
-          osc.type = 'triangle';
-          osc.frequency.setValueAtTime(freq, now + offset);
-          gain.gain.setValueAtTime(0.001, now + offset);
-          gain.gain.linearRampToValueAtTime(state.volume * 0.75, now + offset + 0.012);
-          gain.gain.exponentialRampToValueAtTime(0.001, now + offset + dur);
-          osc.connect(gain);
-          gain.connect(audioCtx.destination);
-          osc.start(now + offset);
-          osc.stop(now + offset + dur + 0.02);
-        });
-      } catch (e) {
-        // Ignore audio context restriction errors
+    let cachedTrackKey = null;
+    let cachedTrackUrl = null;
+
+    function getOrBuildWorkoutTrackUrl() {
+      const weekObj = getCurrentWeekObj();
+      const vIdx = weekObj.variants.length > 1
+        ? (state.selectedVariants[weekObj.week] ?? weekObj.defaultVariant ?? 0)
+        : 0;
+      const key = `${weekObj.week}:${vIdx}`;
+      if (cachedTrackKey === key && cachedTrackUrl) {
+        return cachedTrackUrl;
       }
+
+      if (cachedTrackUrl) {
+        URL.revokeObjectURL(cachedTrackUrl);
+        cachedTrackUrl = null;
+      }
+
+      const segs = getSegments();
+      const totalSec = getTotalDuration();
+      // Add 1.2s tail so the Finish fanfare plays completely before 'ended'
+      const totalSamples = Math.ceil((totalSec + 1.2) * TRACK_SAMPLE_RATE);
+      const trackPcm = new Int16Array(totalSamples); // Zero-initialized natively in milliseconds
+
+      function stampCue(cuePcm, atSec) {
+        const startSample = Math.max(0, Math.floor(atSec * TRACK_SAMPLE_RATE));
+        const maxLen = Math.min(cuePcm.length, totalSamples - startSample);
+        for (let i = 0; i < maxLen; i++) {
+          trackPcm[startSample + i] = cuePcm[i];
+        }
+      }
+
+      // Stamp every interval's cue directly into the audio timeline
+      segs.forEach((seg, idx) => {
+        const cue = seg.type === 'run' ? CUE_PCM.run : CUE_PCM.walk;
+        // Slight 0.04s offset at t=0 so the very first chime isn't clipped by Bluetooth wake-up
+        const atSec = idx === 0 ? 0.04 : seg.start;
+        stampCue(cue, atSec);
+      });
+
+      // Stamp Finish fanfare right at workout completion
+      stampCue(CUE_PCM.finish, totalSec);
+
+      cachedTrackUrl = buildWavBlobFromInt16(trackPcm, TRACK_SAMPLE_RATE);
+      cachedTrackKey = key;
+      return cachedTrackUrl;
     }
 
     // =========================================================================
@@ -680,7 +688,6 @@
           selectedWeek: state.selectedWeek,
           selectedVariants: state.selectedVariants,
           volume: state.volume,
-          keepAliveEnabled: state.keepAliveEnabled,
           vibrateEnabled: state.vibrateEnabled,
           wakeLockEnabled: state.wakeLockEnabled
         }));
@@ -693,20 +700,19 @@
     const initialWeek = Number.isInteger(saved.selectedWeek) && saved.selectedWeek >= 1 && saved.selectedWeek <= 9
       ? saved.selectedWeek
       : 1;
+
     const state = {
       selectedWeek: initialWeek,
       selectedVariants: saved.selectedVariants || { 5: 1, 6: 1 },
       volume: typeof saved.volume === 'number' ? saved.volume : 0.9,
-      keepAliveEnabled: typeof saved.keepAliveEnabled === 'boolean' ? saved.keepAliveEnabled : true,
       vibrateEnabled: typeof saved.vibrateEnabled === 'boolean' ? saved.vibrateEnabled : true,
       wakeLockEnabled: typeof saved.wakeLockEnabled === 'boolean' ? saved.wakeLockEnabled : false,
 
       isRunning: false,
       isFinished: false,
       elapsedSec: 0,
-      anchorEpochMs: 0,
       currentIntervalIndex: 0,
-      tickTimerId: null,
+      uiTimerId: null,
       wakeLockSentinel: null
     };
 
@@ -714,8 +720,8 @@
     // 4. DOM REFERENCES
     // =========================================================================
     const el = {
-      keepAliveAudio: document.getElementById('keepAliveAudio'),
-      cueAudio: document.getElementById('cueAudio'),
+      workoutAudio: document.getElementById('workoutAudio'),
+      previewAudio: document.getElementById('previewAudio'),
       toastContainer: document.getElementById('toastContainer'),
       weekSelect: document.getElementById('weekSelect'),
       variantBar: document.getElementById('variantBar'),
@@ -742,7 +748,6 @@
       testWalkBtn: document.getElementById('testWalkBtn'),
       volumeSlider: document.getElementById('volumeSlider'),
       volumeLabel: document.getElementById('volumeLabel'),
-      keepAliveToggle: document.getElementById('keepAliveToggle'),
       vibrateToggle: document.getElementById('vibrateToggle'),
       wakeLockToggle: document.getElementById('wakeLockToggle'),
       scheduleHeading: document.getElementById('scheduleHeading'),
@@ -830,51 +835,18 @@
       }, 2600);
     }
 
-    // =========================================================================
-    // 6. AUDIO, MEDIA SESSION & WAKE LOCK ENGINE
-    // =========================================================================
-    function playCue(kind) {
-      const url = AUDIO_URLS[kind] || AUDIO_URLS.walk;
-      el.cueAudio.volume = state.volume;
-      el.cueAudio.src = url;
-      el.cueAudio.currentTime = 0;
-      const playPromise = el.cueAudio.play();
-      if (playPromise && typeof playPromise.catch === 'function') {
-        playPromise.catch(() => fallbackBeep(kind));
-      }
-
-      if (state.vibrateEnabled && typeof navigator.vibrate === 'function') {
-        try {
-          if (kind === 'run') navigator.vibrate([180, 70, 180]);
-          else if (kind === 'finish') navigator.vibrate([150, 60, 150, 60, 350]);
-          else navigator.vibrate([320]);
-        } catch (e) {}
-      }
-    }
-
-    function startKeepAlive() {
-      if (!state.keepAliveEnabled) return;
-      el.keepAliveAudio.src = AUDIO_URLS.keepAlive;
-      el.keepAliveAudio.volume = 0.01;
-      const p = el.keepAliveAudio.play();
-      if (p && typeof p.then === 'function') {
-        p.then(() => {
-          updateMediaSession();
-        }).catch(() => {});
-      }
-    }
-
-    function stopKeepAlive() {
+    function triggerVibrate(kind) {
+      if (!state.vibrateEnabled || typeof navigator.vibrate !== 'function') return;
       try {
-        el.keepAliveAudio.pause();
+        if (kind === 'run') navigator.vibrate([180, 70, 180]);
+        else if (kind === 'finish') navigator.vibrate([150, 60, 150, 60, 350]);
+        else navigator.vibrate([320]);
       } catch (e) {}
-      if ('mediaSession' in navigator) {
-        try {
-          navigator.mediaSession.playbackState = 'paused';
-        } catch (e) {}
-      }
     }
 
+    // =========================================================================
+    // 6. MEDIA SESSION & WAKE LOCK
+    // =========================================================================
     function updateMediaSession() {
       if (!('mediaSession' in navigator)) return;
       const segs = getSegments();
@@ -927,57 +899,73 @@
     }
 
     // =========================================================================
-    // 7. TIMER ENGINE (Wall-Clock Drift-Proof)
+    // 7. AUDIO-DRIVEN TIMER ENGINE (Zero Drift, Native Screen-Off Playback)
     // =========================================================================
+    function ensureTrackLoaded() {
+      const url = getOrBuildWorkoutTrackUrl();
+      if (el.workoutAudio.src !== url) {
+        el.workoutAudio.src = url;
+      }
+      el.workoutAudio.volume = state.volume;
+    }
+
     function startTimer() {
+      ensureTrackLoaded();
+
       if (state.isFinished) {
         state.elapsedSec = 0;
         state.currentIntervalIndex = 0;
         state.isFinished = false;
+        el.workoutAudio.currentTime = 0;
+      } else if (Math.abs(el.workoutAudio.currentTime - state.elapsedSec) > 0.3) {
+        el.workoutAudio.currentTime = state.elapsedSec;
       }
 
-      const wasAtStart = state.elapsedSec === 0;
+      const playPromise = el.workoutAudio.play();
       state.isRunning = true;
-      state.anchorEpochMs = Date.now() - state.elapsedSec * 1000;
-
-      startKeepAlive();
       syncWakeLock();
 
-      if (wasAtStart) {
-        const firstSeg = getSegments()[0];
-        playCue(firstSeg.type === 'run' ? 'run' : 'walk');
+      if (playPromise && typeof playPromise.catch === 'function') {
+        playPromise.catch(() => {
+          state.isRunning = false;
+          renderTimerUI();
+          showToast('Tap Start again to allow audio playback');
+        });
       }
 
-      if (state.tickTimerId) clearInterval(state.tickTimerId);
-      state.tickTimerId = setInterval(tick, 200);
+      if (state.uiTimerId) clearInterval(state.uiTimerId);
+      state.uiTimerId = setInterval(syncFromAudio, 200);
       updateMediaSession();
       renderTimerUI();
     }
 
     function pauseTimer() {
-      if (!state.isRunning) return;
-      state.elapsedSec = Math.min(getTotalDuration(), (Date.now() - state.anchorEpochMs) / 1000);
+      if (!state.isRunning && el.workoutAudio.paused) return;
+      el.workoutAudio.pause();
+      state.elapsedSec = Math.min(getTotalDuration(), el.workoutAudio.currentTime || state.elapsedSec);
       state.isRunning = false;
-      if (state.tickTimerId) {
-        clearInterval(state.tickTimerId);
-        state.tickTimerId = null;
+      if (state.uiTimerId) {
+        clearInterval(state.uiTimerId);
+        state.uiTimerId = null;
       }
-      stopKeepAlive();
       syncWakeLock();
       updateMediaSession();
       renderTimerUI();
     }
 
     function resetTimer() {
-      if (state.tickTimerId) {
-        clearInterval(state.tickTimerId);
-        state.tickTimerId = null;
+      if (state.uiTimerId) {
+        clearInterval(state.uiTimerId);
+        state.uiTimerId = null;
       }
+      el.workoutAudio.pause();
+      try {
+        el.workoutAudio.currentTime = 0;
+      } catch (e) {}
       state.isRunning = false;
       state.isFinished = false;
       state.elapsedSec = 0;
       state.currentIntervalIndex = 0;
-      stopKeepAlive();
       syncWakeLock();
       updateMediaSession();
       renderAll();
@@ -989,45 +977,40 @@
       state.currentIntervalIndex = clamped;
       state.elapsedSec = segs[clamped].start;
       state.isFinished = false;
+
+      if (el.workoutAudio.src) {
+        // Seek right to segment start so the baked chime plays cleanly when running
+        el.workoutAudio.currentTime = clamped === 0 ? 0 : segs[clamped].start;
+      }
       if (state.isRunning) {
-        state.anchorEpochMs = Date.now() - state.elapsedSec * 1000;
         const seg = segs[clamped];
-        playCue(seg.type === 'run' ? 'run' : 'walk');
+        triggerVibrate(seg.type === 'run' ? 'run' : 'walk');
       }
       updateMediaSession();
       renderTimerUI();
       scrollActiveIntervalIntoView();
     }
 
-    function tick() {
+    function syncFromAudio() {
       if (!state.isRunning) return;
       const total = getTotalDuration();
-      const newElapsed = (Date.now() - state.anchorEpochMs) / 1000;
+      const curTime = el.workoutAudio.currentTime || 0;
 
-      if (newElapsed >= total) {
+      if (curTime >= total && !state.isFinished) {
         state.elapsedSec = total;
-        state.isRunning = false;
         state.isFinished = true;
-        if (state.tickTimerId) {
-          clearInterval(state.tickTimerId);
-          state.tickTimerId = null;
-        }
-        playCue('finish');
-        stopKeepAlive();
-        syncWakeLock();
+        renderTimerUI();
         updateMediaSession();
-        showToast(`Week ${state.selectedWeek} complete! Great job.`, 'success');
-        renderAll();
         return;
       }
 
-      state.elapsedSec = newElapsed;
-      const newIdx = findSegmentIndexAt(newElapsed);
+      state.elapsedSec = Math.min(total, curTime);
+      const newIdx = findSegmentIndexAt(state.elapsedSec);
       if (newIdx !== state.currentIntervalIndex) {
         state.currentIntervalIndex = newIdx;
         const seg = getSegments()[newIdx];
         const cueKind = seg.type === 'run' ? 'run' : 'walk';
-        playCue(cueKind);
+        triggerVibrate(cueKind);
         updateMediaSession();
         showToast(
           cueKind === 'run'
@@ -1038,6 +1021,61 @@
         scrollActiveIntervalIntoView();
       }
       renderTimerUI();
+    }
+
+    // Keep UI synced if user pauses/resumes from Android lock-screen media controls
+    el.workoutAudio.addEventListener('play', () => {
+      if (!state.isRunning) {
+        state.isRunning = true;
+        if (state.uiTimerId) clearInterval(state.uiTimerId);
+        state.uiTimerId = setInterval(syncFromAudio, 200);
+        syncWakeLock();
+        updateMediaSession();
+        renderTimerUI();
+      }
+    });
+
+    el.workoutAudio.addEventListener('pause', () => {
+      if (state.isRunning && !el.workoutAudio.ended) {
+        state.isRunning = false;
+        state.elapsedSec = Math.min(getTotalDuration(), el.workoutAudio.currentTime || state.elapsedSec);
+        if (state.uiTimerId) {
+          clearInterval(state.uiTimerId);
+          state.uiTimerId = null;
+        }
+        syncWakeLock();
+        updateMediaSession();
+        renderTimerUI();
+      }
+    });
+
+    el.workoutAudio.addEventListener('ended', () => {
+      const total = getTotalDuration();
+      state.elapsedSec = total;
+      state.isRunning = false;
+      state.isFinished = true;
+      if (state.uiTimerId) {
+        clearInterval(state.uiTimerId);
+        state.uiTimerId = null;
+      }
+      triggerVibrate('finish');
+      syncWakeLock();
+      updateMediaSession();
+      showToast(`Week ${state.selectedWeek} complete! Great job.`, 'success');
+      renderAll();
+    });
+
+    el.workoutAudio.addEventListener('timeupdate', () => {
+      if (state.isRunning) syncFromAudio();
+    });
+
+    function playPreviewCue(kind) {
+      el.previewAudio.volume = state.volume;
+      el.previewAudio.src = PREVIEW_URLS[kind] || PREVIEW_URLS.walk;
+      el.previewAudio.currentTime = 0;
+      const p = el.previewAudio.play();
+      if (p && typeof p.catch === 'function') p.catch(() => {});
+      triggerVibrate(kind);
     }
 
     // =========================================================================
@@ -1224,7 +1262,6 @@
       const container = el.intervalList;
       const activeRow = container.querySelector(`button[data-seg-idx="${state.currentIntervalIndex}"]`);
       if (!activeRow) return;
-      // Scroll ONLY inside the interval list container so the main page never jumps
       const rowTop = activeRow.offsetTop - container.offsetTop;
       const rowBottom = rowTop + activeRow.offsetHeight;
       const viewTop = container.scrollTop;
@@ -1264,7 +1301,7 @@
     });
 
     el.testRunBtn.addEventListener('click', () => {
-      playCue('run');
+      playPreviewCue('run');
       el.testRunBtn.classList.remove('sound-flash');
       void el.testRunBtn.offsetWidth;
       el.testRunBtn.classList.add('sound-flash');
@@ -1272,7 +1309,7 @@
     });
 
     el.testWalkBtn.addEventListener('click', () => {
-      playCue('walk');
+      playPreviewCue('walk');
       el.testWalkBtn.classList.remove('sound-flash');
       void el.testWalkBtn.offsetWidth;
       el.testWalkBtn.classList.add('sound-flash');
@@ -1284,18 +1321,10 @@
     el.volumeSlider.addEventListener('input', (e) => {
       const val = Number(e.target.value);
       state.volume = val / 100;
+      el.workoutAudio.volume = state.volume;
+      el.previewAudio.volume = state.volume;
       el.volumeLabel.textContent = `${val}%`;
       savePersisted();
-    });
-
-    el.keepAliveToggle.checked = state.keepAliveEnabled;
-    el.keepAliveToggle.addEventListener('change', (e) => {
-      state.keepAliveEnabled = e.target.checked;
-      savePersisted();
-      if (state.isRunning) {
-        if (state.keepAliveEnabled) startKeepAlive();
-        else stopKeepAlive();
-      }
     });
 
     el.vibrateToggle.checked = state.vibrateEnabled;
@@ -1322,7 +1351,7 @@
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState === 'visible') {
         if (state.isRunning) {
-          tick();
+          syncFromAudio();
           syncWakeLock();
         }
       }
