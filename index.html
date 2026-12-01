@@ -527,7 +527,7 @@
     //    OS media decoder plays every Run/Walk cue even when JS timers are frozen
     //    with the screen locked.
     // =========================================================================
-    const TRACK_SAMPLE_RATE = 11025; // Crisp up to 5.5 kHz, compact in mobile RAM
+    const TRACK_SAMPLE_RATE = 8000; // Crisp up to 4 kHz (covers all chime harmonics), ~30% lighter in Android RAM
 
     const CUE_PATTERNS = {
       // RUN: bright ascending 3-note bell chime (F5 -> A5 -> C6)
@@ -642,7 +642,23 @@
       const totalSec = getTotalDuration();
       // Add 1.2s tail so the Finish fanfare plays completely before 'ended'
       const totalSamples = Math.ceil((totalSec + 1.2) * TRACK_SAMPLE_RATE);
-      const trackPcm = new Int16Array(totalSamples); // Zero-initialized natively in milliseconds
+      const trackPcm = new Int16Array(totalSamples);
+
+      // Fill with an inaudible 22 Hz infrasonic bed (~-48 dBFS, above Chromium's -50 dBFS
+      // silence-suspension threshold) so Android/Brave never auto-pauses during long quiet stretches.
+      const tileLen = TRACK_SAMPLE_RATE; // 1 second (exact 22 cycles -> click-free loop)
+      const keepAliveTile = new Int16Array(tileLen);
+      for (let i = 0; i < tileLen; i++) {
+        keepAliveTile[i] = Math.round(Math.sin((2 * Math.PI * 22 * i) / TRACK_SAMPLE_RATE) * 185);
+      }
+      for (let pos = 0; pos < totalSamples; pos += tileLen) {
+        const remaining = totalSamples - pos;
+        if (remaining >= tileLen) {
+          trackPcm.set(keepAliveTile, pos);
+        } else {
+          trackPcm.set(keepAliveTile.subarray(0, remaining), pos);
+        }
+      }
 
       function stampCue(cuePcm, atSec) {
         const startSample = Math.max(0, Math.floor(atSec * TRACK_SAMPLE_RATE));
@@ -710,6 +726,7 @@
 
       isRunning: false,
       isFinished: false,
+      userInitiatedPause: false,
       elapsedSec: 0,
       currentIntervalIndex: 0,
       uiTimerId: null,
@@ -921,6 +938,7 @@
         el.workoutAudio.currentTime = state.elapsedSec;
       }
 
+      state.userInitiatedPause = false;
       const playPromise = el.workoutAudio.play();
       state.isRunning = true;
       syncWakeLock();
@@ -941,6 +959,7 @@
 
     function pauseTimer() {
       if (!state.isRunning && el.workoutAudio.paused) return;
+      state.userInitiatedPause = true;
       el.workoutAudio.pause();
       state.elapsedSec = Math.min(getTotalDuration(), el.workoutAudio.currentTime || state.elapsedSec);
       state.isRunning = false;
@@ -958,6 +977,7 @@
         clearInterval(state.uiTimerId);
         state.uiTimerId = null;
       }
+      state.userInitiatedPause = true;
       el.workoutAudio.pause();
       try {
         el.workoutAudio.currentTime = 0;
@@ -1037,6 +1057,24 @@
 
     el.workoutAudio.addEventListener('pause', () => {
       if (state.isRunning && !el.workoutAudio.ended) {
+        // If the browser/OS involuntarily paused playback during a workout, immediately try to resume
+        if (!state.userInitiatedPause) {
+          const retry = el.workoutAudio.play();
+          if (retry && typeof retry.catch === 'function') {
+            retry.catch(() => {
+              state.isRunning = false;
+              state.elapsedSec = Math.min(getTotalDuration(), el.workoutAudio.currentTime || state.elapsedSec);
+              if (state.uiTimerId) {
+                clearInterval(state.uiTimerId);
+                state.uiTimerId = null;
+              }
+              syncWakeLock();
+              updateMediaSession();
+              renderTimerUI();
+            });
+          }
+          return;
+        }
         state.isRunning = false;
         state.elapsedSec = Math.min(getTotalDuration(), el.workoutAudio.currentTime || state.elapsedSec);
         if (state.uiTimerId) {
@@ -1047,6 +1085,15 @@
         updateMediaSession();
         renderTimerUI();
       }
+    });
+
+    ['stalled', 'waiting'].forEach(evt => {
+      el.workoutAudio.addEventListener(evt, () => {
+        if (state.isRunning && !state.userInitiatedPause && el.workoutAudio.paused && !el.workoutAudio.ended) {
+          const p = el.workoutAudio.play();
+          if (p && typeof p.catch === 'function') p.catch(() => {});
+        }
+      });
     });
 
     el.workoutAudio.addEventListener('ended', () => {
